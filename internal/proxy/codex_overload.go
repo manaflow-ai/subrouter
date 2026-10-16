@@ -297,6 +297,11 @@ func codexRetryableCapacityResponse(response *http.Response) (*http.Response, bo
 	if !capacity {
 		return response, false
 	}
+	// Capture the provider's retry guidance before replacing the body. The
+	// final retryable envelope must not turn a long upstream cooldown into the
+	// old unconditional one-second hint.
+	retryAfter := response.Header.Get("Retry-After")
+	retryHint := codexCapacityRetryHint(response)
 	_ = response.Body.Close()
 	body := []byte(codexRetryableCapacityBody)
 	if response.Header == nil {
@@ -307,7 +312,14 @@ func codexRetryableCapacityResponse(response *http.Response) (*http.Response, bo
 	response.Header.Del("Content-Encoding")
 	response.Header.Del("Content-Range")
 	response.Header.Set("Content-Type", "application/json")
-	response.Header.Set("Retry-After", "1")
+	if strings.TrimSpace(retryAfter) == "" {
+		if retryHint > 0 {
+			seconds := (retryHint + time.Second - 1) / time.Second
+			response.Header.Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		} else {
+			response.Header.Set("Retry-After", "1")
+		}
+	}
 	response.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	response.ContentLength = int64(len(body))
 	response.TransferEncoding = nil

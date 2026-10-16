@@ -65,6 +65,53 @@ func TestAutonomousRetryHonorsProviderRetryAfter(t *testing.T) {
 	}
 }
 
+func TestAutonomousRetryClassifiesFinal400CapacityAndPreservesHint(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	var waits []time.Duration
+	attempts := 0
+	transport := autonomousAgentRetryTransport{
+		provider: accounts.ProviderCodex,
+		base: autonomousRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"server_is_overloaded","retry_after":30}}`)),
+					Request:    r,
+				}, nil
+			}
+			return autonomousLimitsResponse(r, http.StatusOK, ""), nil
+		}),
+		now: func() time.Time { return now },
+		sleep: func(_ context.Context, delay time.Duration) bool {
+			waits = append(waits, delay)
+			now = now.Add(delay)
+			return true
+		},
+	}
+	response, err := transport.RoundTrip(autonomousLimitsRequest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || attempts != 2 {
+		t.Fatalf("status=%d attempts=%d, want 200 after retrying final 400 capacity", response.StatusCode, attempts)
+	}
+	if len(waits) != 1 || waits[0] < 30*time.Second {
+		t.Fatalf("waits=%v, want the JSON retry hint as the backoff floor", waits)
+	}
+}
+
+func TestAutonomousRetryBackoffHasJitter(t *testing.T) {
+	for i := 0; i < 32; i++ {
+		wait := autonomousRetryBackoff(1)
+		if wait < 800*time.Millisecond || wait > 1200*time.Millisecond {
+			t.Fatalf("attempt-one backoff=%v, want jitter within 20%% of one second", wait)
+		}
+	}
+}
+
 func TestAutonomousRetryReturnsLongProviderThrottleUnmodified(t *testing.T) {
 	attempts := 0
 	sleeps := 0

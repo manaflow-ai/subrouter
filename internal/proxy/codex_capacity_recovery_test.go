@@ -121,6 +121,36 @@ func TestCodexRetryableCapacityResponse(t *testing.T) {
 	}
 }
 
+func TestCodexRetryableCapacityResponsePreservesRetryAfter(t *testing.T) {
+	response := &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"45"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"server_is_overloaded"}}`)),
+	}
+	response, converted := codexRetryableCapacityResponse(response)
+	if !converted || response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("converted=%t status=%d, want converted 503", converted, response.StatusCode)
+	}
+	if got := response.Header.Get("Retry-After"); got != "45" {
+		t.Fatalf("Retry-After=%q, want upstream 45s hint", got)
+	}
+}
+
+func TestCodexRetryableCapacityResponsePromotesJSONRetryHint(t *testing.T) {
+	response := &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"server_is_overloaded","retry_after":2.5}}`)),
+	}
+	response, converted := codexRetryableCapacityResponse(response)
+	if !converted {
+		t.Fatal("capacity response was not converted")
+	}
+	if got := response.Header.Get("Retry-After"); got != "3" {
+		t.Fatalf("Retry-After=%q, want rounded-up JSON retry hint", got)
+	}
+}
+
 func TestCodexPersistRetryHonorsUnboundedPostFallbackWait(t *testing.T) {
 	config := &CodexOverloadFailoverConfig{persistGap: func() time.Duration { return 0 }}
 	transport := codexOverloadFailoverTransport{server: &Server{CodexOverloadFailover: config}}

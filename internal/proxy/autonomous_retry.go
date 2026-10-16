@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -214,6 +215,16 @@ func autonomousRetryableResponse(provider accounts.Provider, response *http.Resp
 	if response == nil {
 		return false, response, ""
 	}
+	// Codex capacity can arrive as a final 400 JSON error after the inner
+	// account pass is exhausted. Classify every status here, not only 2xx SSE
+	// responses, so the autonomous pass can replay it before exposing it.
+	if provider == accounts.ProviderCodex {
+		failed, reason, replaced := codexOverloadFailure(response)
+		if failed {
+			return true, replaced, reason
+		}
+		response = replaced
+	}
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
 		switch provider {
 		case accounts.ProviderClaude:
@@ -222,12 +233,6 @@ func autonomousRetryableResponse(provider accounts.Provider, response *http.Resp
 					return true, response, "stream_overloaded"
 				}
 			}
-		case accounts.ProviderCodex:
-			failed, reason, replaced := codexOverloadFailure(response)
-			if failed {
-				return true, replaced, reason
-			}
-			response = replaced
 		}
 	}
 	if response.StatusCode == http.StatusTooManyRequests {
@@ -256,7 +261,10 @@ func autonomousRetryBackoff(attempt int) time.Duration {
 		attempt = 1
 	}
 	wait := time.Second << min(attempt-1, 4)
-	return min(wait, 15*time.Second)
+	wait = min(wait, 15*time.Second)
+	// Spread autonomous retries so a pool-wide capacity event does not cause a
+	// synchronized burst. The upstream hint is applied separately as a floor.
+	return codexJitter(wait, 0.2)
 }
 
 // Honor an upstream throttle's minimum retry delay. This decision is separate
@@ -264,13 +272,21 @@ func autonomousRetryBackoff(attempt int) time.Duration {
 // and excluded from autonomous retries.
 func autonomousRetryWait(response *http.Response, attempt int, now time.Time) time.Duration {
 	wait := autonomousRetryBackoff(attempt)
-	if response == nil || (response.StatusCode != http.StatusTooManyRequests &&
-		response.StatusCode != http.StatusServiceUnavailable &&
-		response.StatusCode != 529) {
+	if response == nil {
 		return wait
 	}
+	if raw := strings.TrimSpace(response.Header.Get("Retry-After-Ms")); raw != "" {
+		if ms, err := strconv.ParseFloat(raw, 64); err == nil && ms > 0 {
+			wait = max(wait, time.Duration(ms*float64(time.Millisecond)))
+		}
+	}
 	if until := parseRetryAfter(strings.TrimSpace(response.Header.Get("Retry-After")), now); until.After(now) {
-		return max(wait, until.Sub(now))
+		wait = max(wait, until.Sub(now))
+	}
+	// Capacity hints commonly arrive in the JSON body, including on a final
+	// 400 response. codexOverloadFailure has already peeked and restitched it.
+	if hint := codexCapacityRetryHint(response); hint > 0 {
+		wait = max(wait, hint)
 	}
 	return wait
 }

@@ -229,8 +229,11 @@ type Server struct {
 	// codexWebSocketTurnRetryDelay overrides the autonomous websocket turn
 	// backoff; a test seam, nil in production.
 	codexWebSocketTurnRetryDelay func(attempt int) time.Duration
-	codexPersistLoops            *codexPersistLoops
-	codexShedding                *codexSheddingTracker
+	// codexWebSocketTurnRetryNow overrides the retry clock for bounded-budget
+	// tests; nil uses the process clock.
+	codexWebSocketTurnRetryNow func() time.Time
+	codexPersistLoops          *codexPersistLoops
+	codexShedding              *codexSheddingTracker
 	// azureCodexRejects remembers request fields an Azure deployment refused.
 	azureCodexRejects *azureCodexFieldMemory
 	// claudeWebBalances holds CLI-pushed Claude prepaid balances for the

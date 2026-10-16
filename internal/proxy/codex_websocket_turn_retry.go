@@ -24,6 +24,9 @@ var errCodexWebSocketTurnRetry = errors.New("codex websocket turn is retried beh
 const (
 	codexWebSocketTurnRetryBase = 500 * time.Millisecond
 	codexWebSocketTurnRetryMax  = 30 * time.Second
+	// Keep an autonomous websocket turn within the same request-wide horizon as
+	// HTTP pooled retries. Client cancellation still ends the wait immediately.
+	codexWebSocketTurnRetryMaxElapsed = autonomousRetryMaxElapsed
 )
 
 // codexWebSocketTurnRetryDelay is the wait before the attempt'th replay:
@@ -43,6 +46,13 @@ func (s Server) webSocketTurnRetryDelay(attempt int) time.Duration {
 		return s.codexWebSocketTurnRetryDelay(attempt)
 	}
 	return codexWebSocketTurnRetryDelay(attempt)
+}
+
+func (s Server) webSocketTurnRetryClock() time.Time {
+	if s.codexWebSocketTurnRetryNow != nil {
+		return s.codexWebSocketTurnRetryNow()
+	}
+	return time.Now()
 }
 
 // webSocketUpstreamLink is the upstream side of one proxied websocket. Data
@@ -190,8 +200,18 @@ func (s Server) retryCodexWebSocketTurn(ctx context.Context, link *webSocketUpst
 		return false
 	}
 	chained := codexWebSocketCreateChained(body)
+	deadline := s.webSocketTurnRetryClock().Add(codexWebSocketTurnRetryMaxElapsed)
 	for attempt := 0; ; attempt++ {
-		if !link.wait(ctx, s.webSocketTurnRetryDelay(attempt)) {
+		delay := s.webSocketTurnRetryDelay(attempt)
+		if s.webSocketTurnRetryClock().Add(delay).After(deadline) {
+			if s.Logger != nil {
+				s.Logger.Warn("codex websocket turn retry budget exhausted",
+					"agent", agentType, "session", sessionID, "account", accountID,
+					"attempt", attempt)
+			}
+			return false
+		}
+		if !link.wait(ctx, delay) {
 			return false
 		}
 		if !connAlive {

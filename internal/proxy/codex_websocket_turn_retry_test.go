@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -67,6 +68,19 @@ func turnRetryProxy(t *testing.T, upstream *httptest.Server, delay func(int) tim
 }
 
 func noTurnRetryDelay(int) time.Duration { return 0 }
+
+func TestAutonomousCodexWebSocketRetryStopsAtElapsedBudget(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	server := Server{
+		codexWebSocketTurnRetryDelay: func(int) time.Duration { return autonomousRetryMaxElapsed + time.Second },
+		codexWebSocketTurnRetryNow:   func() time.Time { return now },
+	}
+	state := &webSocketModelState{autonomousRetrying: true, pendingBodies: [][]byte{[]byte(`{"type":"response.create"}`)}}
+	link := &webSocketUpstreamLink{done: make(chan struct{})}
+	if server.retryCodexWebSocketTurn(context.Background(), link, state, "codex", "session", "account", true) {
+		t.Fatal("websocket retry continued past the autonomous elapsed budget")
+	}
+}
 
 // readTurn reads client messages until the completion and fails on anything
 // a user would see besides the successful turn: an error event or a close.
