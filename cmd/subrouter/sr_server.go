@@ -1690,6 +1690,13 @@ func usageRowsFromServerUsageStatuses(statuses []remoteServerUsageStatus) []srUs
 		if status.Provider == accounts.ProviderClaude && (row.planType == "" || strings.EqualFold(row.planType, "claude")) {
 			row.planType = "unknown"
 		}
+		if row.usageThrottled && serverUsageThrottleError(status.Error) {
+			// Legacy servers encoded a telemetry 429 in Error. It is an
+			// observation failure, not an account failure; retained windows or an
+			// optimistic score keep the profile usable.
+			status.Error = ""
+			row.err = nil
+		}
 		if status.Error != "" {
 			row.err = errors.New(status.Error)
 			// Keep a last-known usage snapshot useful to the display even when
