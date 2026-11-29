@@ -3329,7 +3329,8 @@ func usageRowStatusTier(row srUsageRow) int {
 	if row.cooked {
 		return 4
 	}
-	if row.usageThrottled || (row.err != nil && serverUsageThrottleError(row.err.Error())) {
+	if (row.usageThrottled || (row.err != nil && serverUsageThrottleError(row.err.Error()))) &&
+		!hasAccountWideQuotaEvidence(row.windows) {
 		return 5
 	}
 	if row.err != nil || (row.authChecked && !row.authValid) || usageRowProviderFailure(row) {
@@ -4061,6 +4062,15 @@ func usageGridState(row srUsageRow) string {
 			return "temp"
 		}
 	}
+	if usageProvider(row) == accounts.ProviderClaude && row.usageThrottled {
+		if row.err != nil {
+			return "error"
+		}
+		if row.active {
+			return "active"
+		}
+		return "ready"
+	}
 	if row.usageThrottled {
 		if row.err != nil {
 			return "error"
@@ -4227,8 +4237,6 @@ func usageGridStateColor(row srUsageRow) string {
 		return ansiDim
 	case usageProvider(row) == accounts.ProviderGrok && row.authMode == accounts.AuthModeOAuth && row.providerHealth == "stored" && row.err == nil:
 		return ansiDim
-	case row.usageThrottled:
-		return ansiYellow
 	case row.providerHealth != "" && row.providerHealth != "auth ok" && row.providerHealth != "ok" && row.providerHealth != "not checked":
 		return ansiRed
 	case row.err != nil || row.cooked:
@@ -4247,8 +4255,6 @@ func usageGridStateColor(row srUsageRow) string {
 func usageGridPickColor(row srUsageRow) string {
 	switch {
 	case claudeCreditCooldownActive(row):
-		return ansiYellow
-	case row.usageThrottled:
 		return ansiYellow
 	case (row.err != nil && !qwenTelemetryOnlyFailure(row)) || row.cooked:
 		return ansiRed
@@ -4291,15 +4297,13 @@ func compactPickReason(row srUsageRow) string {
 		// present on a plain telemetry 429. They are useful in their own
 		// column, but they do not prove that the account-wide subscription
 		// quota is exhausted or that the account is otherwise unavailable.
-		// Keep the high-signal Use text as "usage throttled" until an
-		// account-wide window or a successful usage read supplies routing
-		// evidence.
+		// Keep the actual quota text when an account-wide window is available.
 		if len(row.windows) > 0 && hasAccountWideQuotaEvidence(row.windows) {
 			row.err = nil
 			row.usageThrottled = false
 			return compactPickReason(row)
 		}
-		return "usage throttled"
+		return "quota pending"
 	}
 	// A usage refresh can fail after the server has retained a last-known-good
 	// quota snapshot. Keep the reset-aware Use text in that case; State and the

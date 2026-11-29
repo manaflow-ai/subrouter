@@ -1164,8 +1164,12 @@ func TestUsageRowsFromServerUsageStatusesKeepsStaleWindowsOnError(t *testing.T) 
 				t.Fatalf("rows = %+v, want one row", rows)
 			}
 			row := rows[0]
-			if row.err == nil {
-				t.Fatal("provider error was dropped")
+			telemetryThrottle := strings.Contains(providerError, "429")
+			if telemetryThrottle && row.err != nil {
+				t.Fatalf("telemetry throttle became an account error: %v", row.err)
+			}
+			if !telemetryThrottle && row.err == nil {
+				t.Fatal("provider authentication error was dropped")
 			}
 			if row.score.Headroom <= 0 || row.score.ShortHeadroom <= 0 {
 				t.Fatalf("stale usage score = %+v, want preserved headroom", row.score)
@@ -1174,7 +1178,7 @@ func TestUsageRowsFromServerUsageStatusesKeepsStaleWindowsOnError(t *testing.T) 
 				t.Fatalf("stale usage score = %+v, want preserved hourly reset", row.score)
 			}
 			if row.gtoRecommended {
-				t.Fatal("errored row must not be recommended for routing")
+				t.Fatalf("Claude row should not be marked as a Codex recommendation")
 			}
 		})
 	}
