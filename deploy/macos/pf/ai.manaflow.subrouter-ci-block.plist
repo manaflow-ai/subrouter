@@ -11,7 +11,7 @@
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StartInterval</key>
-	<integer>60</integer>
+	<integer>15</integer>
 	<key>Nice</key>
 	<integer>5</integer>
 	<key>StandardOutPath</key>

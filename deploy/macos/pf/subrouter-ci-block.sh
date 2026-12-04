@@ -6,11 +6,16 @@
 # could reach a model through it; this closes the router to the hosts that run CI:
 #   - tags tag:ci, tag:fleet, tag:mac-mini-cluster, tag:chromium-builder;
 #   - host names github-*, cmux-linux-pool-*, cmux-linux-scaler*, cmux-fleet-*, aws-m4pro-*, cmux-aws-*,
-#     m4pro-N, mac-N, trunk-*, cmux-rust-builder-*, cmux-build-cache-*, cmux-browser-chromium-builder*.
-# This host's own addresses are never blocked, and neither is a host tagged tag:austin-admin (an admin's machine that
-# also carries tag:mac-mini-cluster).
+#     m4pro-N, mac-N, cmuxN, trunk-*, gh-exit-*, cmux-rust-builder-*, cmux-build-cache-*,
+#     cmux-browser-chromium-builder*.
+# This host's own addresses are never blocked, and neither are two personal machines that carry
+# tag:mac-mini-cluster: hosts tagged tag:austin-admin, and austins-mac-mini (Austin's mini runs his Chief, not CI).
 #
-# Runs every minute (LaunchDaemon ai.manaflow.subrouter-ci-block). Every peer's addresses are kept, online or not, so
+# A new address (a GitHub runner joins with a new one on each run) can open a connection before the next refresh, and
+# pf keeps an open connection's state after the address enters the table. So the refresh runs every 15 s, and each
+# address that enters the table has its open connections to this host killed once.
+#
+# Runs every 15 s (LaunchDaemon ai.manaflow.subrouter-ci-block). Every peer's addresses are kept, online or not, so
 # a host that comes back is blocked before its first request. When the tailnet cannot be read, the table keeps its
 # last contents: an empty answer never opens the router. Best effort: it always exits 0.
 set -u
@@ -30,26 +35,34 @@ if ! "${TAILSCALE}" status --json >"${tmp}.json" 2>/dev/null; then
   exit 0
 fi
 
-if ! /usr/bin/python3 -I - "${tmp}.json" >"${tmp}" <<'PY'; then
+if ! /usr/bin/python3 -I - "${tmp}.json" "${FILE}" >"${tmp}" <<'PY'; then
 import json, re, sys
 
 TAGS = {"tag:ci", "tag:fleet", "tag:mac-mini-cluster", "tag:chromium-builder"}
 ALLOW_TAGS = {"tag:austin-admin"}
+ALLOW_NAMES = {"austins-mac-mini"}
 NAMES = re.compile(r"^(github-|cmux-linux-pool-|cmux-linux-scaler|cmux-fleet-|aws-m4pro-|cmux-aws-|m4pro-\d|mac-\d"
-                   r"|trunk-|cmux-rust-builder|cmux-build-cache|cmux-browser-chromium-builder)", re.I)
+                   r"|cmux\d+$|trunk-|gh-exit-|cmux-rust-builder|cmux-build-cache|cmux-browser-chromium-builder)", re.I)
 d = json.load(open(sys.argv[1]))
+try:
+    current = sum(1 for line in open(sys.argv[2]) if line.strip())
+except OSError:
+    current = 0
 own = set(d.get("Self", {}).get("TailscaleIPs") or [])
 out = set()
 for p in (d.get("Peer") or {}).values():
     tags = set(p.get("Tags") or [])
-    name = p.get("HostName") or ""
-    if tags & ALLOW_TAGS:
+    # The OS host name ("Austin's Mac mini") and the MagicDNS label (austins-mac-mini) can differ: check both.
+    names = {(p.get("HostName") or "").lower(), (p.get("DNSName") or "").split(".")[0].lower()} - {""}
+    if tags & ALLOW_TAGS or names & ALLOW_NAMES:
         continue
-    if tags & TAGS or NAMES.match(name):
+    if tags & TAGS or any(NAMES.match(n) for n in names):
         out |= set(p.get("TailscaleIPs") or [])
 out -= own
-if len(out) < 5:
-    sys.exit("too few hosts: %d" % len(out))  # a partial answer; keep the last table
+# A partial tailnet answer must not shrink the table: fewer than 5 addresses, or under half of the current table,
+# keeps the last table.
+if len(out) < max(5, current // 2):
+    sys.exit("too few hosts: %d (table has %d)" % (len(out), current))
 print("\n".join(sorted(out)))
 PY
   log "could not build the list; table unchanged"
@@ -63,9 +76,20 @@ want="$(wc -l <"${tmp}" | tr -d ' ')"
 if cmp -s "${tmp}" "${FILE}" 2>/dev/null && [ "${live}" = "${want}" ]; then
   exit 0
 fi
+added="$(pfctl -a "${ANCHOR}" -t subrouter_ci_block -T show 2>/dev/null | tr -d ' ' | LC_ALL=C sort | LC_ALL=C comm -13 - "${tmp}")"
 install -m 644 -o root -g wheel "${tmp}" "${FILE}" || { log "install failed"; exit 0; }
 if pfctl -a "${ANCHOR}" -t subrouter_ci_block -T replace -f "${FILE}" >/dev/null 2>&1; then
   log "table set: $(wc -l <"${FILE}" | tr -d ' ') addresses"
+  # Close the connections a new address opened before it was blocked. pfctl on macOS kills states by host pair, not
+  # by port, so this drops all of that host's open connections to this host once; anything other than the router
+  # reconnects, and the router port then refuses it. Only addresses new to the table are touched.
+  own_ips="$("${TAILSCALE}" ip 2>/dev/null)"
+  for ip in ${added}; do
+    for own in ${own_ips}; do
+      pfctl -k "${ip}" -k "${own}" >/dev/null 2>&1
+    done
+  done
+  [ -n "${added}" ] && log "killed open connections from $(echo "${added}" | wc -l | tr -d ' ') new addresses"
 else
   log "pfctl table replace failed (is the anchor loaded? subrouter-pf.sh loads it)"
 fi
