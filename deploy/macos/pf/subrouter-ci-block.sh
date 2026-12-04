@@ -7,7 +7,8 @@
 #   - tags tag:ci, tag:fleet, tag:mac-mini-cluster, tag:chromium-builder;
 #   - host names github-*, cmux-linux-pool-*, cmux-linux-scaler*, cmux-fleet-*, aws-m4pro-*, cmux-aws-*,
 #     m4pro-N, mac-N, trunk-*, cmux-rust-builder-*, cmux-build-cache-*, cmux-browser-chromium-builder*.
-# This host's own addresses are never blocked.
+# This host's own addresses are never blocked, and neither is a host tagged tag:austin-admin (an admin's machine that
+# also carries tag:mac-mini-cluster).
 #
 # Runs every minute (LaunchDaemon ai.manaflow.subrouter-ci-block). Every peer's addresses are kept, online or not, so
 # a host that comes back is blocked before its first request. When the tailnet cannot be read, the table keeps its
@@ -33,6 +34,7 @@ if ! /usr/bin/python3 -I - "${tmp}.json" >"${tmp}" <<'PY'; then
 import json, re, sys
 
 TAGS = {"tag:ci", "tag:fleet", "tag:mac-mini-cluster", "tag:chromium-builder"}
+ALLOW_TAGS = {"tag:austin-admin"}
 NAMES = re.compile(r"^(github-|cmux-linux-pool-|cmux-linux-scaler|cmux-fleet-|aws-m4pro-|cmux-aws-|m4pro-\d|mac-\d"
                    r"|trunk-|cmux-rust-builder|cmux-build-cache|cmux-browser-chromium-builder)", re.I)
 d = json.load(open(sys.argv[1]))
@@ -41,6 +43,8 @@ out = set()
 for p in (d.get("Peer") or {}).values():
     tags = set(p.get("Tags") or [])
     name = p.get("HostName") or ""
+    if tags & ALLOW_TAGS:
+        continue
     if tags & TAGS or NAMES.match(name):
         out |= set(p.get("TailscaleIPs") or [])
 out -= own
@@ -52,7 +56,11 @@ PY
   exit 0
 fi
 
-if cmp -s "${tmp}" "${FILE}" 2>/dev/null; then
+# The file can match while the live table does not (pf rules were reloaded, or an earlier replace failed): compare the
+# live table's size too, and replace it whenever either differs.
+live="$(pfctl -a "${ANCHOR}" -t subrouter_ci_block -T show 2>/dev/null | wc -l | tr -d ' ')"
+want="$(wc -l <"${tmp}" | tr -d ' ')"
+if cmp -s "${tmp}" "${FILE}" 2>/dev/null && [ "${live}" = "${want}" ]; then
   exit 0
 fi
 install -m 644 -o root -g wheel "${tmp}" "${FILE}" || { log "install failed"; exit 0; }
