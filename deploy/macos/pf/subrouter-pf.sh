@@ -22,6 +22,9 @@ fi
 # ruleset load below, which would leave the router port open to the LAN, so
 # an absent list means no egress, never no pf.
 [ -f "${EGRESS_FILE}" ] || install -m 644 -o root -g wheel /dev/null "${EGRESS_FILE}" 2>/dev/null || true
+# The same for the CI block table (subrouter-ci-block.sh fills it).
+CIBLOCK_FILE="${ANCHOR_FILE}.ciblock"
+[ -f "${CIBLOCK_FILE}" ] || install -m 644 -o root -g wheel /dev/null "${CIBLOCK_FILE}" 2>/dev/null || true
 
 # Enable pf if it is not already on. -E bumps a reference count and is safe to
 # call when pf is already enabled by something else.
