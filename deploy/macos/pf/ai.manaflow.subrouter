@@ -13,6 +13,19 @@
 #
 # The egress table is read from ai.manaflow.subrouter.egress next to this file
 # (one tailnet IPv4 per line); subrouter-pf.sh creates it empty when missing.
+#
+# Every `user` rule here is TCP and matches SYNs only (`flags S/SA`). To match
+# `user`, pf looks up the packet's socket (pf_socket_lookup) while it holds its
+# global lock, taking the TCP pcbinfo lock under it. A rule with no flags does
+# that lookup for EVERY packet of EVERY process whose address and port match
+# (all tailnet TCP traffic of the host, about 1,000 packets a second on a busy
+# host), and on macOS 26.5 that lock order deadlocks with a socket call that
+# waits on pf while a TCP timer holds the pcbinfo lock: the whole network stack
+# stops, configd's watchdog misses its 180 s check-in and the kernel panics
+# ("userspace watchdog timeout: no successful checkins from configd"). A SYN
+# is the only packet that opens a connection, so blocking SYNs keeps the
+# intent and leaves one lookup per new connection. deploy/macos/tests/
+# pf-anchor-test.sh fails on a `user` rule without flags S/SA or on UDP.
 
 table <subrouter_egress> persist file "/etc/pf.anchors/ai.manaflow.subrouter.egress"
 
@@ -28,13 +41,16 @@ block in quick proto tcp to any port 31415
 # --- outbound egress isolation for the router user ---
 # Allow MagicDNS first (100.100.100.100 is inside 100.64.0.0/10) so the router
 # can still resolve upstream API hostnames.
-pass  out quick proto { tcp udp } from any to 100.100.100.100 port 53 user _subrouter keep state
+# TCP only: nothing below blocks UDP, and a UDP `user` rule would look up the
+# socket of every DNS packet any process sends to MagicDNS.
+pass  out quick proto tcp from any to 100.100.100.100 port 53 user _subrouter flags S/SA keep state
 # Regional egress proxies (tag:egress: GCP in Frankfurt and Tokyo, plus one
 # Fly.io machine per region). The router may CONNECT through them so Codex
 # requests can leave from another region when the local pool answers
 # server_is_overloaded. Port 3128 only. The table file lists their tailnet
 # IPv4s; refresh it with subrouter fly-egress.sh sync-router.
-pass  out quick proto tcp from any to <subrouter_egress> port 3128 user _subrouter keep state
+pass  out quick proto tcp from any to <subrouter_egress> port 3128 user _subrouter flags S/SA keep state
 # Block any other NEW connection from the router user into tailnet address space.
-block out quick proto tcp from any to 100.64.0.0/10       user _subrouter
-block out quick proto tcp from any to fd7a:115c:a1e0::/48 user _subrouter
+# flags S/SA: pf checks flags before `user`, so other packets skip the lookup.
+block out quick proto tcp from any to 100.64.0.0/10       user _subrouter flags S/SA
+block out quick proto tcp from any to fd7a:115c:a1e0::/48 user _subrouter flags S/SA

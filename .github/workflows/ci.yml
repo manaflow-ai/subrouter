@@ -117,6 +117,7 @@ jobs:
           bash deploy/macos/tests/verify-healthy-count-test.sh
           bash deploy/macos/tests/verify-reroute-invariant-test.sh
           bash deploy/macos/tests/cli-autoupdate-test.sh
+          bash deploy/macos/tests/pf-anchor-test.sh
 
       - name: Set up Go
         uses: actions/setup-go@v6
