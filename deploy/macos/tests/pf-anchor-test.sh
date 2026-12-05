@@ -25,7 +25,7 @@ check() { # check <description> <condition-result>
 # socket of more than a SYN; exit 0 when there is none.
 lint_anchor() {
   local bad=0 line rule
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
     rule="${line%%#*}"
     case "$rule" in
       *" user "*) ;;
@@ -52,7 +52,7 @@ check "anchor file exists" $?
 
 out="$(lint_anchor "$ANCHOR")"
 rc=$?
-[ -n "$out" ] && printf '%s\n' "$out"
+[ -z "$out" ] || printf '%s\n' "$out"
 check "every user rule in the anchor is TCP with flags S/SA" "$rc"
 
 grep -Eq '^block out quick proto tcp from any to 100\.64\.0\.0/10 +user _subrouter flags S/SA' "$ANCHOR"
