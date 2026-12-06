@@ -120,6 +120,7 @@ jobs:
           name: release-assets
           path: dist/release/*
           if-no-files-found: error
+          retention-days: 3
 
   github-release:
     name: Publish GitHub release
