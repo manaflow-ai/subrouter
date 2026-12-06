@@ -186,3 +186,4 @@ jobs:
           name: gcp-${{ inputs.deploy_environment }}-${{ inputs.operation }}-${{ inputs.release_tag }}-${{ github.run_attempt }}
           path: artifacts
           if-no-files-found: warn
+          retention-days: 3

@@ -273,6 +273,7 @@ jobs:
             ${{ runner.temp }}/subrouter-linux-amd64.source-sha
             ${{ runner.temp }}/subrouter-linux-amd64.sha256
           if-no-files-found: error
+          retention-days: 3
 
   docker-smoke:
     name: Docker local and team profiles
