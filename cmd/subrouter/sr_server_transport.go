@@ -59,31 +59,18 @@ func secureTenantServerURLWithResolvers(
 }
 
 func pinTenantURLToTailscaleNode(ctx context.Context, parsed *url.URL, server srServerConfig, load tailscaleStatusLoader) (string, error) {
-	if load == nil {
-		return "", errors.New("could not verify Tailscale for plaintext tenant routing")
-	}
-	data, err := load(ctx)
-	if err != nil {
-		return "", errors.New("could not verify Tailscale for plaintext tenant routing")
-	}
-	var status tailscaleStatusDocument
-	if err := json.Unmarshal(data, &status); err != nil || !status.Self.Online {
-		return "", errors.New("Tailscale is offline; plaintext tenant routing is disabled")
-	}
-	node, ok, err := tailscaleNodeByID(data, server.TailscaleNodeID)
-	if err != nil || !ok || !node.Online || !serverURLBelongsToTailscaleNode(server.URL, node) {
-		return "", errors.New("tenant server does not match an online Tailscale node")
-	}
-	addresses := make([]net.IPAddr, 0, len(node.TailscaleIPs))
-	for _, rawIP := range node.TailscaleIPs {
-		if ip := net.ParseIP(strings.TrimSpace(rawIP)); ip != nil && safeAccountImportHTTPIP(ip) {
-			addresses = append(addresses, net.IPAddr{IP: ip})
+	return withTenantTailscaleStatus(ctx, load, func(status tailscaleStatusDocument) (string, error) {
+		node, ok := status.nodeByID(strings.TrimSpace(server.TailscaleNodeID))
+		if !ok || !node.Online || !serverURLBelongsToTailscaleNode(server.URL, node) {
+			return "", errors.New("tenant server does not match an online Tailscale node")
 		}
-	}
-	if len(addresses) == 0 {
+		for _, rawIP := range node.TailscaleIPs {
+			if ip := net.ParseIP(strings.TrimSpace(rawIP)); ip != nil && safeAccountImportHTTPIP(ip) {
+				return pinParsedURL(parsed, ip), nil
+			}
+		}
 		return "", errors.New("Tailscale node has no verified tailnet address")
-	}
-	return pinParsedURL(parsed, addresses[0].IP), nil
+	})
 }
 
 func pinTenantURLToVerifiedAddresses(ctx context.Context, parsed *url.URL, lookup serverIPLookup, load tailscaleStatusLoader) (string, error) {
@@ -108,21 +95,69 @@ func pinTenantURLToVerifiedAddresses(ctx context.Context, parsed *url.URL, looku
 		}
 		return pinParsedURL(parsed, selected), nil
 	}
+	return withTenantTailscaleStatus(ctx, load, func(status tailscaleStatusDocument) (string, error) {
+		if !tenantURLAddressesBelongToOnlineTailscaleNode(parsed, addresses, status) {
+			return "", errors.New("plaintext tenant destination is not an authenticated Tailscale node")
+		}
+		return pinParsedURL(parsed, addresses[0].IP), nil
+	})
+}
+
+func withTenantTailscaleStatus(ctx context.Context, load tailscaleStatusLoader, verify func(tailscaleStatusDocument) (string, error)) (string, error) {
+	unverified := errors.New("could not verify Tailscale for plaintext tenant routing")
+	offline := errors.New("Tailscale is offline; plaintext tenant routing is disabled")
 	if load == nil {
-		return "", errors.New("could not verify Tailscale for plaintext tenant routing")
+		return "", unverified
 	}
-	data, err := load(ctx)
-	if err != nil {
-		return "", errors.New("could not verify Tailscale for plaintext tenant routing")
+	retryCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	// After a restart, the status command, Self, and the peer map can
+	// recover at different times. Require one fresh snapshot to prove both
+	// ends before releasing a route.
+	lastErr := unverified
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := retryCtx.Err(); err != nil {
+			return "", fmt.Errorf("%v: %w", lastErr, err)
+		}
+		data, err := load(retryCtx)
+		if retryCtx.Err() != nil {
+			return "", fmt.Errorf("%v: %w", lastErr, retryCtx.Err())
+		}
+		if err != nil {
+			lastErr = unverified
+		} else {
+			var status tailscaleStatusDocument
+			if err := json.Unmarshal(data, &status); err != nil {
+				return "", errors.New("could not decode Tailscale status for plaintext tenant routing")
+			}
+			if status.Self.Online {
+				route, err := verify(status)
+				if err == nil {
+					return route, nil
+				}
+				lastErr = err
+			} else {
+				lastErr = offline
+			}
+			switch status.BackendState {
+			case "Running", "Starting", "NoState":
+			default:
+				return "", lastErr
+			}
+		}
+		if attempt == 2 {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 250 * time.Millisecond)
+		select {
+		case <-retryCtx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("%v: %w", lastErr, retryCtx.Err())
+		case <-timer.C:
+		}
 	}
-	var status tailscaleStatusDocument
-	if err := json.Unmarshal(data, &status); err != nil || !status.Self.Online {
-		return "", errors.New("Tailscale is offline; plaintext tenant routing is disabled")
-	}
-	if !tenantURLAddressesBelongToOnlineTailscaleNode(parsed, addresses, status) {
-		return "", errors.New("plaintext tenant destination is not an authenticated Tailscale node")
-	}
-	return pinParsedURL(parsed, addresses[0].IP), nil
+	return "", lastErr
 }
 
 func reachableLoopbackAddress(ctx context.Context, parsed *url.URL, addresses []net.IPAddr) (net.IP, error) {
