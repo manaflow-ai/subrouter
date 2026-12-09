@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -355,6 +356,8 @@ func isDirectSRCommand(command string) bool {
 func serve(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := flags.String("addr", "127.0.0.1:31415", "listen address")
+	tlsCertFile := flags.String("tls-cert-file", "", "PEM certificate chain for the TCP listener")
+	tlsKeyFile := flags.String("tls-key-file", "", "PEM private key for the TCP listener")
 	localDataSocket := flags.String("local-data-socket", "", "private mode-0600 Unix socket for local credential-bearing requests")
 	upstreamRaw := flags.String("upstream", "", "force one upstream base URL for all accounts")
 	codexUpstreamRaw := flags.String("codex-upstream", "https://chatgpt.com/backend-api/codex", "Codex subscription upstream base URL")
@@ -426,6 +429,13 @@ func serve(args []string) error {
 	cloudBaseURL := flags.String("cloud-base-url", "", "override the cmux.com API origin loaded from the cloud config")
 	cloudCredentialSource := flags.String("cloud-credential-source", "", "override the credential source loaded from the cloud config: team, local, or legacy")
 	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if (*tlsCertFile != "" || *tlsKeyFile != "") && strings.TrimSpace(os.Getenv(inheritedListenerFDEnv)) != "" {
+		return errors.New("TCP listener TLS options belong on the public listener, not on a supervised worker")
+	}
+	tlsConfig, err := loadPublicTLSConfig(*tlsCertFile, *tlsKeyFile)
+	if err != nil {
 		return err
 	}
 	if selectacct.MinNewSessionHeadroom <= 0 || selectacct.MinNewSessionHeadroom >= 1 {
@@ -1081,6 +1091,8 @@ func serve(args []string) error {
 	}
 	httpServer := &http.Server{
 		Addr:              *addr,
+		TLSConfig:         tlsConfig,
+		Protocols:         publicListenerProtocols(tlsConfig),
 		Handler:           multiTenantHandler.Handler(server.Handler()),
 		ConnContext:       proxy.LocalDataConnContext,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -1527,6 +1539,33 @@ func shutdownOnSignal(server *http.Server, lifecycle *proxy.Lifecycle, sig os.Si
 	return <-errCh
 }
 
+func loadPublicTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("--tls-cert-file and --tls-key-file must be set together")
+	}
+	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load TCP listener TLS certificate: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
+}
+
+func publicListenerProtocols(config *tls.Config) *http.Protocols {
+	if config == nil {
+		return nil
+	}
+	// The Responses WebSocket upgrade requires HTTP/1.1 hijacking.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return protocols
+}
+
 func listenAndServeHTTP(server *http.Server, logger *slog.Logger) error {
 	listener, err := inheritedListenerFromEnv()
 	if err != nil {
@@ -1536,19 +1575,32 @@ func listenAndServeHTTP(server *http.Server, logger *slog.Logger) error {
 		if logger != nil {
 			logger.Info("using inherited supervisor socket", "addr", listener.Addr().String())
 		}
-		return server.Serve(listener)
+		return servePublicListener(server, listener)
 	}
 	listeners, err := inheritedSystemdListeners()
 	if err != nil {
 		return err
 	}
 	if len(listeners) == 0 {
-		return server.ListenAndServe()
+		return servePublicListener(server, nil)
 	}
 	if logger != nil {
-		logger.Info("using inherited systemd socket", "listeners", len(listeners), "addr", listeners[0].Addr().String())
+		logger.Info("using inherited systemd socket", "addr", listeners[0].Addr().String(), "listeners", len(listeners))
 	}
-	return server.Serve(listeners[0])
+	return servePublicListener(server, listeners[0])
+}
+
+func servePublicListener(server *http.Server, listener net.Listener) error {
+	if listener == nil {
+		if server.TLSConfig != nil {
+			return server.ListenAndServeTLS("", "")
+		}
+		return server.ListenAndServe()
+	}
+	if server.TLSConfig != nil {
+		return server.ServeTLS(listener, "", "")
+	}
+	return server.Serve(listener)
 }
 
 func inheritedSystemdListeners() ([]net.Listener, error) {
