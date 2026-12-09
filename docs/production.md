@@ -11,6 +11,27 @@ Use this checklist before putting a shared Subrouter on a tailnet or a public-fa
 - Set a distinct `SUBROUTER_ACCOUNT_IMPORT_TOKEN` for account onboarding. It authorizes only `GET` and `POST /_subrouter/account-import`; it cannot read admin APIs or proxy traffic.
 - Credential transfer uses authenticated HTTP `GET` and `POST`, never SSH, SCP, or gcloud.
 
+## HTTPS with direct TCP connections
+
+An HTTP reverse proxy replaces the TCP peer address with its own. Use direct
+TLS when the server needs the original peer address for tailnet identity or
+request attribution. Supply a certificate for the server's DNS name and its
+private key when starting the server:
+
+```sh
+subrouter serve --addr "<tailnet-address>:31415" \
+  --tls-cert-file /path/to/fullchain.pem --tls-key-file /path/to/key.pem
+sr server add team --url "https://<server-dns-name>:31415"
+```
+
+The supervised worker socket uses plaintext HTTP for internal readiness and
+handoff. These flags are for direct serving and are rejected on a supervised
+worker. Clients and readiness probes must use the DNS name on the certificate
+and trust its issuer. For a Tailscale DNS name, obtain the certificate with
+`tailscale cert`. Keep the key file readable only by the server user. The server loads
+the certificate at startup, so restart or replace the serving worker after
+renewal. The private local Unix socket continues to use HTTP.
+
 ## Linux install
 
 ```bash
