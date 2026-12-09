@@ -55,8 +55,9 @@ type tailscaleNodeStatus struct {
 }
 
 type tailscaleStatusDocument struct {
-	Self tailscaleNodeStatus            `json:"Self"`
-	Peer map[string]tailscaleNodeStatus `json:"Peer"`
+	BackendState string                         `json:"BackendState"`
+	Self         tailscaleNodeStatus            `json:"Self"`
+	Peer         map[string]tailscaleNodeStatus `json:"Peer"`
 }
 
 type tailscaleStatusLoader func(context.Context) ([]byte, error)
@@ -137,15 +138,20 @@ func tailscaleNodeByID(data []byte, nodeID string) (tailscaleNodeStatus, bool, e
 	if err := json.Unmarshal(data, &status); err != nil {
 		return tailscaleNodeStatus{}, false, fmt.Errorf("decode tailscale status: %w", err)
 	}
+	node, ok := status.nodeByID(nodeID)
+	return node, ok, nil
+}
+
+func (status tailscaleStatusDocument) nodeByID(nodeID string) (tailscaleNodeStatus, bool) {
 	if strings.TrimSpace(status.Self.ID) == nodeID {
-		return status.Self, true, nil
+		return status.Self, true
 	}
 	for _, peer := range status.Peer {
 		if strings.TrimSpace(peer.ID) == nodeID {
-			return peer, true, nil
+			return peer, true
 		}
 	}
-	return tailscaleNodeStatus{}, false, nil
+	return tailscaleNodeStatus{}, false
 }
 
 func tailscaleServerURL(serverURL string, node tailscaleNodeStatus) (string, error) {

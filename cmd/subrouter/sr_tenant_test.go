@@ -427,3 +427,69 @@ func TestWriteClaudeProxyEnvClearsStaleTenantKey(t *testing.T) {
 		t.Fatalf("stale tenant key kept: %v", env["ANTHROPIC_AUTH_TOKEN"])
 	}
 }
+
+func TestTenantScopedHTTPWaitsForTailscaleReconnect(t *testing.T) {
+	const transitioning = `{"BackendState":"Running","Self":{"Online":false}}`
+	const selfOnly = `{"BackendState":"Running","Self":{"Online":true}}`
+	const ready = `{"BackendState":"Running","Self":{"Online":true},"Peer":{"server":{"ID":"server","TailscaleIPs":["100.88.0.9"],"Online":true}}}`
+	const stopped = `{"BackendState":"Stopped","Self":{"Online":false}}`
+	const rawURL = "http://100.88.0.9:31415/t/" + testTenantKey
+
+	for _, tc := range []struct {
+		name        string
+		node        string
+		snapshots   []string
+		wantSuccess bool
+	}{
+		{name: "known peer", node: "server", snapshots: []string{transitioning, selfOnly, ready}, wantSuccess: true},
+		{name: "verified address", snapshots: []string{transitioning, ready}, wantSuccess: true},
+		{name: "status command recovers", node: "server", snapshots: []string{"", ready}, wantSuccess: true},
+		{name: "wrong peer", node: "other", snapshots: []string{transitioning, ready, ready}},
+		{name: "stays offline", node: "server", snapshots: []string{transitioning, transitioning, transitioning}},
+		{name: "stopped", node: "server", snapshots: []string{stopped}},
+		{name: "invalid status", node: "server", snapshots: []string{"not JSON"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			load := func(context.Context) ([]byte, error) {
+				if calls == len(tc.snapshots) {
+					t.Fatal("unexpected extra status read")
+				}
+				snapshot := tc.snapshots[calls]
+				calls++
+				if snapshot == "" {
+					return nil, errors.New("status command unavailable")
+				}
+				return []byte(snapshot), nil
+			}
+			config := srServerConfig{URL: rawURL, TenantKey: testTenantKey, TailscaleNodeID: tc.node}
+			got, err := secureTenantServerURLWithResolvers(t.Context(), rawURL, config, nil, load)
+			if calls != len(tc.snapshots) {
+				t.Fatalf("status reads = %d, want %d", calls, len(tc.snapshots))
+			}
+			if tc.wantSuccess {
+				if err != nil || got != rawURL {
+					t.Fatalf("routing after reconnect = %q, %v", got, err)
+				}
+			} else if err == nil || got != "" {
+				t.Fatal("released tenant route without a verified online peer")
+			}
+		})
+	}
+}
+
+func TestTenantScopedHTTPCancelsTailscaleBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const rawURL = "http://100.88.0.9:31415/t/" + testTenantKey
+	calls := 0
+	load := func(context.Context) ([]byte, error) {
+		calls++
+		cancel()
+		return []byte(`{"BackendState":"Running","Self":{"Online":false}}`), nil
+	}
+	got, err := secureTenantServerURLWithResolvers(ctx, rawURL, srServerConfig{TenantKey: testTenantKey}, nil, load)
+	if got != "" || !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled routing = %q, %v after %d status reads", got, err, calls)
+	}
+}
