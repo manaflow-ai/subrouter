@@ -151,7 +151,7 @@ Clients can send a self-reported user email for teammate-level observability:
 X-Subrouter-User-Email
 ```
 
-`X-Subrouter-User` and `X-User-Email` are accepted as aliases. Subrouter normalizes the address, stores it on the session assignment, includes it in proxy logs as `user`, and exposes it in `/_subrouter/sessions`.
+`X-Subrouter-User` and `X-User-Email` are accepted as aliases. Subrouter normalizes the address, stores it on the session assignment, includes a hash of it in proxy logs as `user_hash`, and exposes it in `/_subrouter/sessions`.
 
 This is not authentication. Subrouter strips `X-Subrouter-Session`, `X-Subrouter-Agent`, `X-Subrouter-User-Email`, `X-Subrouter-User`, and `X-User-Email` before forwarding upstream.
 
@@ -220,7 +220,7 @@ Claude Code:
 - Read profile metadata from `~/.subrouter/codex/claude.json`.
 - Read per-profile credentials from `~/.subrouter/codex/claude/<profile>` or macOS Keychain using Claude Code's `Claude Code-credentials-<hash>` service naming.
 - Profile switching, env output, run, remove, and login are native Go commands under `sr claude`. `sr add claude` stores a one-year `claude setup-token` credential (access token, recorded expiry, `user:inference` scope, no refresh token); `sr claude login` keeps the refreshable browser OAuth credential. Every refresh path no-ops without a refresh token, so a setup token is used until its expiry and then fails closed with a terminal `no usable credential` error naming the re-add command.
-- Bare `sr claude` manages local profiles. `sr claude proxy [claude args...]` is
+- Bare `sr claude` interactively launches pooled Claude; local profiles are managed by `sr claude list`, `switch`, `run`, and `remove`. `sr claude proxy [claude args...]` is
   the explicit profileless pooled launcher: it uses the selected Subrouter
   server, needs no local daemon when that server is remote, and passes Claude
   arguments through unchanged.
