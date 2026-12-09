@@ -31,6 +31,11 @@ const (
 // it as a pooled sr codex launch would.
 func turnRetryProxy(t *testing.T, upstream *httptest.Server, delay func(int) time.Duration) *websocket.Conn {
 	t.Helper()
+	return turnRetryProxyDialer(t, upstream, delay)()
+}
+
+func turnRetryProxyDialer(t *testing.T, upstream *httptest.Server, delay func(int) time.Duration) func() *websocket.Conn {
+	t.Helper()
 	upstreamURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -54,16 +59,19 @@ func turnRetryProxy(t *testing.T, upstream *httptest.Server, delay func(int) tim
 	proxy := httptest.NewServer(server.Handler())
 	t.Cleanup(proxy.Close)
 	wsURL := "ws" + strings.TrimPrefix(proxy.URL, "http") + "/v1/responses"
-	conn, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
-		"X-Subrouter-Session":  []string{"turn-retry"},
-		AgentRetryPolicyHeader: []string{"autonomous"},
-	})
-	if err != nil {
-		t.Fatalf("dial: %v", err)
+	return func() *websocket.Conn {
+		t.Helper()
+		conn, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+			"X-Subrouter-Session":  []string{"turn-retry"},
+			AgentRetryPolicyHeader: []string{"autonomous"},
+		})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_ = response.Body.Close()
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
 	}
-	_ = response.Body.Close()
-	t.Cleanup(func() { _ = conn.Close() })
-	return conn
 }
 
 func noTurnRetryDelay(int) time.Duration { return 0 }
@@ -215,6 +223,99 @@ func TestAutonomousCodexWebSocketChainedTurnClosesWhenUpstreamDrops(t *testing.T
 	var closeErr *websocket.CloseError
 	if err == nil || !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
 		t.Fatalf("client read = %q, %v; want 1012 so Codex resends the full context", body, err)
+	}
+}
+
+func TestCodexWebSocketReconnectAfterInterruptedPartialResponse(t *testing.T) {
+	const original = `{"type":"response.create","input":"interrupted turn"}`
+	const next = `{"type":"response.create","input":"new turn after reconnect"}`
+	upgrader := websocket.Upgrader{}
+	var turnCount atomic.Int32
+	firstDisconnected := make(chan struct{})
+	sendSecondDelta := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			t.Errorf("read turn: %v", err)
+			return
+		}
+		switch turnCount.Add(1) {
+		case 1:
+			if string(payload) != original {
+				t.Errorf("first request = %s", payload)
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(turnRetryDelta)); err != nil {
+				t.Errorf("write partial response: %v", err)
+			}
+			select {
+			case <-sendSecondDelta:
+			case <-time.After(5 * time.Second):
+				t.Error("client did not receive the first delta")
+				return
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(turnRetryDelta)); err != nil {
+				t.Errorf("write second partial response: %v", err)
+				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, replay, err := conn.ReadMessage(); err == nil {
+				t.Errorf("interrupted turn was replayed: %s", replay)
+			} else if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+				t.Errorf("upstream stayed open after the client disconnected: %v", err)
+			}
+			close(firstDisconnected)
+		case 2:
+			if string(payload) != next {
+				t.Errorf("reconnected request = %s", payload)
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(turnRetryCompleted)); err != nil {
+				t.Errorf("write completed response: %v", err)
+			}
+		default:
+			t.Errorf("unexpected extra turn: %s", payload)
+		}
+	}))
+	defer upstream.Close()
+
+	dial := turnRetryProxyDialer(t, upstream, noTurnRetryDelay)
+	client := dial()
+	if err := client.WriteMessage(websocket.TextMessage, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, partial, err := client.ReadMessage(); err != nil || string(partial) != turnRetryDelta {
+		t.Fatalf("partial response = %q, %v", partial, err)
+	}
+	close(sendSecondDelta)
+	if _, partial, err := client.ReadMessage(); err != nil || string(partial) != turnRetryDelta {
+		t.Fatalf("stream did not stay open for the second delta: %q, %v", partial, err)
+	}
+	// Drop the socket after the delivered deltas and before completion.
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstDisconnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not disconnect upstream")
+	}
+
+	reconnected := dial()
+	if err := reconnected.WriteMessage(websocket.TextMessage, []byte(next)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTurn(t, reconnected); len(got) != 1 || got[0] != turnRetryCompleted {
+		t.Fatalf("reconnected turn = %q", got)
+	}
+	if got := turnCount.Load(); got != 2 {
+		t.Fatalf("upstream saw %d turns, want 2", got)
 	}
 }
 
