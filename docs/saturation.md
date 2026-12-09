@@ -46,7 +46,8 @@ switching on overload is an operator opt-in
 (`SUBROUTER_CLAUDE_OVERLOAD_REROUTE=1`, `SUBROUTER_CODEX_OVERLOAD_FAILOVER=1`),
 and even then a Codex conversation past about 32k input tokens
 (`SUBROUTER_CODEX_OVERLOAD_FAILOVER_MAX_INPUT`) is only protected from being
-moved at placement by other sessions' capacity marks; if its own request hits
+moved at placement by other sessions' capacity marks (HTTP requests only: a
+WebSocket upgrade has no body to size); if its own request hits
 capacity and the same-account retry fails, it can still move. One client request has a shared
 six-attempt ceiling across account failover and same-account transport repair,
 even when the configured pool is larger; the overload ladders carry their own
