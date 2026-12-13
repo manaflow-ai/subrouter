@@ -28,13 +28,18 @@ block in quick proto tcp to any port 31415
 # --- outbound egress isolation for the router user ---
 # Allow MagicDNS first (100.100.100.100 is inside 100.64.0.0/10) so the router
 # can still resolve upstream API hostnames.
-pass  out quick proto { tcp udp } from any to 100.100.100.100 port 53 user _subrouter keep state
+pass  out quick proto tcp from any to 100.100.100.100 port 53 user _subrouter flags S/SA keep state
+pass  out quick proto udp from any to 100.100.100.100 port 53 user _subrouter keep state
 # Regional egress proxies (tag:egress: GCP in Frankfurt and Tokyo, plus one
 # Fly.io machine per region). The router may CONNECT through them so Codex
 # requests can leave from another region when the local pool answers
 # server_is_overloaded. Port 3128 only. The table file lists their tailnet
 # IPv4s; refresh it with subrouter fly-egress.sh sync-router.
-pass  out quick proto tcp from any to <subrouter_egress> port 3128 user _subrouter keep state
+pass  out quick proto tcp from any to <subrouter_egress> port 3128 user _subrouter flags S/SA keep state
 # Block any other NEW connection from the router user into tailnet address space.
-block out quick proto tcp from any to 100.64.0.0/10       user _subrouter
-block out quick proto tcp from any to fd7a:115c:a1e0::/48 user _subrouter
+# Every TCP `user` rule matches SYNs only (flags S/SA): a `user` match makes pf
+# look up the owning socket, and doing that on every packet can deadlock pf's
+# lock against the TCP pcbinfo lock (configd hangs, the watchdog panics).
+# deploy/macos/tests/pf-anchor-user-rules-test.sh enforces this.
+block out quick proto tcp from any to 100.64.0.0/10       user _subrouter flags S/SA
+block out quick proto tcp from any to fd7a:115c:a1e0::/48 user _subrouter flags S/SA
